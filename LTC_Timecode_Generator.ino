@@ -3,6 +3,70 @@
 #include <esp_now.h>
 #include <WiFi.h>
 #include <esp_timer.h>
+#include <MD_MAX72xx.h>
+#include <SPI.h>
+
+// --- PIN DEFINITIONEN FÜR MATRIX ---
+#define DATA_PIN  23 // DIN 
+#define CLK_PIN   18 // CLK 
+#define CS_PIN    5  // CS / LOAD 
+#define MAX_DEVICES 4
+
+// Standard 4-in-1 Matrizen (wie von AZDelivery) sind meistens vom Typ FC16_HW. 
+// Falls die Zahlen später spiegelverkehrt oder gedreht sind, ändere das hier zu MD_MAX72XX::GENERIC_HW
+#define HARDWARE_TYPE MD_MAX72XX::FC16_HW
+
+MD_MAX72XX mx = MD_MAX72XX(HARDWARE_TYPE, DATA_PIN, CLK_PIN, CS_PIN, MAX_DEVICES);
+
+// Kompakter 3x7 Font, damit 8 Zeichen (HH:MM:SS:FF) genau auf 32 Spalten passen
+const uint8_t font3x7[10][3] = {
+  {0x7F, 0x41, 0x7F}, // 0
+  {0x00, 0x00, 0x7F}, // 1
+  {0x79, 0x49, 0x4F}, // 2
+  {0x49, 0x49, 0x7F}, // 3
+  {0x0F, 0x08, 0x7F}, // 4
+  {0x4F, 0x49, 0x79}, // 5
+  {0x7F, 0x49, 0x79}, // 6
+  {0x01, 0x01, 0x7F}, // 7
+  {0x7F, 0x49, 0x7F}, // 8
+  {0x4F, 0x49, 0x7F}  // 9
+};
+
+// Hilfsfunktion zum Zeichnen einer Ziffer an einer bestimmten Spaltenposition
+void drawDigit(int startCol, int digit) {
+  for(int i = 0; i < 3; i++) {
+    mx.setColumn(startCol - i, font3x7[digit][i]);
+  }
+}
+
+// Hauptfunktion zum Updaten der Timecode-Anzeige
+void updateTimecodeDisplay(uint8_t h, uint8_t m, uint8_t s, uint8_t f) {
+  // Stoppt das automatische Matrix-Update während wir zeichnen (verhindert Flackern)
+  mx.control(MD_MAX72XX::UPDATE, MD_MAX72XX::OFF);
+  mx.clear();
+
+  // Stunden (Spalte 31 bis 25)
+  drawDigit(31, h / 10);
+  drawDigit(27, h % 10);
+  mx.setColumn(24, 0x24); // Doppelpunkt (Pixelreihe 2 und 5)
+
+  // Minuten (Spalte 23 bis 17)
+  drawDigit(23, m / 10);
+  drawDigit(19, m % 10);
+  mx.setColumn(16, 0x24); // Doppelpunkt
+
+  // Sekunden (Spalte 15 bis 9)
+  drawDigit(15, s / 10);
+  drawDigit(11, s % 10);
+  mx.setColumn(8, 0x24); // Doppelpunkt
+
+  // Frames (Spalte 7 bis 1)
+  drawDigit(7, f / 10);
+  drawDigit(3, f % 10);
+
+  // Pusht das gesamte fertige Bild zeitgleich auf die Matrix
+  mx.control(MD_MAX72XX::UPDATE, MD_MAX72XX::ON);
+}
 
 RTC_DS3231 rtc;
 
@@ -763,7 +827,10 @@ void setup()
   lastRtcSyncTime = rtc.now();
   lastMicros = micros();
 
-  
+  // -- Matrix Initialisierung für Filmklappe --
+  mx.begin();
+  mx.control(MD_MAX72XX::INTENSITY, 8); // Helligkeit von 0 (sehr dunkel) bis 15 (sehr hell)
+  mx.clear();
 
   /*while(1)
   {
@@ -837,7 +904,13 @@ void loop()
       }
       secondCounter++;
   }
-
+  // Diese Variable merkt sich den letzten Frame, um unnötige Updates zu vermeiden
+  static uint8_t last_displayed_frame = 255; 
+  
+  if (frames != last_displayed_frame) {
+    updateTimecodeDisplay(hourCount, minuteCount, secondCount, frameCount);
+    last_displayed_frame = frames;
+  }
   //DebugLog(String(getAdjustedMicros()) + ' ' + String(micros()));
 }
 

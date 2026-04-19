@@ -1,5 +1,7 @@
-# diy_timecode_generator
-SMPTE standard-compliant DIY LTC timecode generator, that supports framerates of 24, 25, or 30 fps (NDF).
+# diy_timecode_generator_and_digislate
+SMPTE standard-compliant DIY LTC timecode generator, that supports framerates of 24, 25, or 30 fps (NDF) and a timecode display for a digital film slate.
+Based on the DYI Timecode Generator by Tim Kunz (https://github.com/mitkunz/diy_timecode_generator).
+This fork is vibecoded with Gemini Pro 3.1.
 
 ## Features
 •	SMPTE standard-compliant LTC timecode generator
@@ -21,8 +23,6 @@ SMPTE standard-compliant DIY LTC timecode generator, that supports framerates of
 
 	Important note: Make sure that the board has a LiPo Controller (and connector) and runs on 3V3.
     Tested with Dealike ESP-32S.
-
-
  
 •	3,7 V 2000mAh 1S Lithium Battery (for ESP32)
 
