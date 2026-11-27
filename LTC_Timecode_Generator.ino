@@ -1,948 +1,603 @@
+/*
+ * ============================================================================
+ *  DIY LTC Timecode Generator – ESP32 (WEMOS/LOLIN32 Lite) + DS3231
+ * ============================================================================
+ *
+ *  SMPTE-LTC (Linear Timecode), 24 oder 25 fps, Non-Drop-Frame.
+ *  Der Timecode entspricht der Tageszeit der DS3231-RTC (Time-of-Day).
+ *
+ *  Genauigkeit:
+ *    Das 1-Hz-Rechtecksignal (SQW) des DS3231 ist die Zeitreferenz. Jede
+ *    Sekunde beginnt exakt auf der fallenden SQW-Flanke mit Frame 00. Innerhalb
+ *    der Sekunde werden die Bits mit einem Hardware-Timer erzeugt, dessen Takt
+ *    laufend gegen die SQW-Flanken nachgemessen wird. Dadurch driftet der
+ *    Generator nur so viel wie der DS3231 (±2 ppm ≈ 0,17 s/Tag) und nicht wie
+ *    der ESP32-Quarz.
+ *
+ *  Benötigt:
+ *    - Arduino-ESP32 Core 3.x (ESP-IDF 5.x)
+ *    - RTClib (Adafruit)
+ *    Board-Auswahl in der Arduino IDE: "WEMOS LOLIN32 Lite"
+ *
+ * ----------------------------------------------------------------------------
+ *  VERDRAHTUNG (alle Pins unten änderbar)
+ * ----------------------------------------------------------------------------
+ *
+ *  DS3231-Modul        LOLIN32 Lite
+ *    VCC  ............ GPIO 33  (RTC wird vom ESP mit Strom versorgt; im Deep
+ *                               Sleep läuft sie über ihre Knopfzelle weiter)
+ *    GND  ............ GND
+ *    SDA  ............ GPIO 19
+ *    SCL  ............ GPIO 23
+ *    SQW  ............ GPIO 26  (1-Hz-Referenz; interner Pull-up aktiv)
+ *
+ *  Ein/Aus-Schalter (SPST oder SPDT)
+ *    GPIO 32 ---o/ o--- GND        geschlossen = EIN, offen = AUS (Deep Sleep)
+ *
+ *  FPS-Schalter (SPST oder SPDT)
+ *    GPIO 27 ---o/ o--- GND        geschlossen = 24 fps, offen = 25 fps
+ *
+ *  Status-LED: Onboard-LED an GPIO 22 (low-aktiv)
+ *
+ *  LTC-Ausgang GPIO 25 -> analoge Ausgangsstufe (Pegel + Flankensteilheit):
+ *
+ *   GPIO25 --[R1 2k2]--+---------------+--[R3 10k]--+------------- MIC-Abgriff
+ *                      |               |            |
+ *                    [R2 1k]      [C1 15nF]     [R4 100R]
+ *                      |               |            |
+ *                     GND             GND          GND
+ *                      ^
+ *                      +--- LINE-Abgriff (~1 Vss, Ri ≈ 700 Ω)
+ *
+ *   LINE-Abgriff ----o\                  Umschalter LINE/MIC (SPDT)
+ *                      o----[C2 10µF]---+---- TRRS Tip + Ring1
+ *   MIC-Abgriff  ----o                  |     (später parallel: BNC-Mitte)
+ *                                    [R5 100k]  (definiert DC-Pegel)
+ *                                       |
+ *   GND ---------------------------------+---- TRRS Ring2 + Sleeve (BNC-Schirm)
+ *
+ *    - LINE ≈ 1 Vss: für TC-IN-Buchsen (BMPCC, Z CAM, RED, Tentacle-Eingänge …)
+ *    - MIC  ≈ 10 mVss: für Mikrofoneingänge (Timecode als Audiospur)
+ *      Bei Bedarf R4 anpassen (z.B. 220R für lauter) oder 10k-Trimmpoti nutzen.
+ *    - C1 begrenzt die Anstiegszeit auf ~25 µs (SMPTE 12M: 25 ±5 µs).
+ *    - C2 blockt DC und schützt vor Plug-in-Power des Mikrofoneingangs.
+ *    - BNC-Erweiterung: BNC-Mitte an denselben Punkt wie TRRS Tip (nach C2),
+ *      BNC-Schirm an GND. Für BNC am besten den LINE-Pegel verwenden.
+ *    - Tip+Ring1 parallel: funktioniert mit TRS- (Stereo) und TRRS-Kabeln.
+ *
+ * ----------------------------------------------------------------------------
+ *  BEDIENUNG
+ * ----------------------------------------------------------------------------
+ *  - Schalter EIN: ESP32 startet, liest die RTC, nach 1–2 s läuft der Timecode.
+ *  - Schalter AUS: Ausgang stumm, WLAN aus, RTC-Versorgung aus, Deep Sleep.
+ *  - FPS-Wechsel wird zur nächsten vollen Sekunde übernommen.
+ *  - Zeit stellen: Nach dem Einschalten ist für WIFI_WINDOW_MS (Standard 5 min)
+ *    ein WLAN-Access-Point aktiv (bleibt an, solange ein Gerät verbunden ist):
+ *        SSID: LTC-Generator   Passwort: timecode
+ *        Im Browser:  http://192.168.4.1
+ *    "Handyzeit übernehmen" stellt die RTC auf die Zeit des Handys
+ *    (Genauigkeit ~1 Frame, abhängig von der WLAN-Latenz).
+ *
+ *  Status-LED:
+ *    kurzer Blitz pro Sekunde  = Timecode läuft
+ *    langer Blitz pro Sekunde  = Timecode läuft, WLAN aktiv
+ *    schnelles Blinken         = Fehler: kein SQW-Signal vom DS3231
+ * ============================================================================
+ */
+
+#include <Arduino.h>
 #include <Wire.h>
 #include <RTClib.h>
-#include <esp_now.h>
 #include <WiFi.h>
-#include <esp_timer.h>
-#include <MD_MAX72xx.h>
-#include <SPI.h>
+#include <WebServer.h>
+#include "driver/gptimer.h"
+#include "driver/gpio.h"
+#include "driver/rtc_io.h"
+#include "esp_sleep.h"
+#include "soc/soc.h"
+#include "soc/gpio_reg.h"
 
-// --- PIN DEFINITIONEN FÜR MATRIX ---
-#define DATA_PIN  23 // DIN 
-#define CLK_PIN   18 // CLK 
-#define CS_PIN    5  // CS / LOAD 
-#define MAX_DEVICES 4
+// ---------------------------------------------------------------------------
+//  Konfiguration
+// ---------------------------------------------------------------------------
+#define PIN_LTC_OUT       25   // LTC-Ausgang (muss < 32 sein)
+#define PIN_FPS_SWITCH    27   // LOW = 24 fps, HIGH = 25 fps
+#define PIN_POWER_SWITCH  32   // LOW = EIN, HIGH = AUS (muss RTC-GPIO sein)
+#define PIN_RTC_SQW       26   // 1-Hz-SQW vom DS3231
+#define PIN_RTC_POWER     33   // Versorgung des DS3231 (-1 = fest an 3V3)
+#define PIN_I2C_SDA       19
+#define PIN_I2C_SCL       23
+#define PIN_LED           22   // Onboard-LED LOLIN32 Lite
+#define LED_ACTIVE_LOW    true
 
-// Standard 4-in-1 Matrizen (wie von AZDelivery) sind meistens vom Typ FC16_HW. 
-// Falls die Zahlen später spiegelverkehrt oder gedreht sind, ändere das hier zu MD_MAX72XX::GENERIC_HW
-#define HARDWARE_TYPE MD_MAX72XX::FC16_HW
+#define WIFI_SSID         "LTC-Generator"
+#define WIFI_PASSWORD     "timecode"          // mind. 8 Zeichen
+#define WIFI_WINDOW_MS    (5UL * 60UL * 1000UL)
 
-MD_MAX72XX mx = MD_MAX72XX(HARDWARE_TYPE, DATA_PIN, CLK_PIN, CS_PIN, MAX_DEVICES);
+#define DEBUG_SERIAL      true
 
-// Kompakter 3x7 Font, damit 8 Zeichen (HH:MM:SS:FF) genau auf 32 Spalten passen
-const uint8_t font3x7[10][3] = {
-  {0x7F, 0x41, 0x7F}, // 0
-  {0x00, 0x00, 0x7F}, // 1
-  {0x79, 0x49, 0x4F}, // 2
-  {0x49, 0x49, 0x7F}, // 3
-  {0x0F, 0x08, 0x7F}, // 4
-  {0x4F, 0x49, 0x79}, // 5
-  {0x7F, 0x49, 0x79}, // 6
-  {0x01, 0x01, 0x7F}, // 7
-  {0x7F, 0x49, 0x7F}, // 8
-  {0x4F, 0x49, 0x7F}  // 9
-};
+// Die Bits einer Sekunde werden etwas schneller getaktet als die gemessene
+// Sekundenlänge, damit das letzte Halbbit garantiert vor der nächsten SQW-Flanke
+// ausgegeben wird. Das letzte Halbbit wird dadurch um ~MARGIN µs länger
+// (bei 250 µs Halbbitlänge unkritisch).
+#define SCHEDULE_MARGIN_US  20
 
-// Hilfsfunktion zum Zeichnen einer Ziffer an einer bestimmten Spaltenposition
-void drawDigit(int startCol, int digit) {
-  for(int i = 0; i < 3; i++) {
-    mx.setColumn(startCol - i, font3x7[digit][i]);
-  }
-}
-
-// Hauptfunktion zum Updaten der Timecode-Anzeige
-void updateTimecodeDisplay(uint8_t h, uint8_t m, uint8_t s, uint8_t f) {
-  // Stoppt das automatische Matrix-Update während wir zeichnen (verhindert Flackern)
-  mx.control(MD_MAX72XX::UPDATE, MD_MAX72XX::OFF);
-  mx.clear();
-
-  // Stunden (Spalte 31 bis 25)
-  drawDigit(31, h / 10);
-  drawDigit(27, h % 10);
-  mx.setColumn(24, 0x24); // Doppelpunkt (Pixelreihe 2 und 5)
-
-  // Minuten (Spalte 23 bis 17)
-  drawDigit(23, m / 10);
-  drawDigit(19, m % 10);
-  mx.setColumn(16, 0x24); // Doppelpunkt
-
-  // Sekunden (Spalte 15 bis 9)
-  drawDigit(15, s / 10);
-  drawDigit(11, s % 10);
-  mx.setColumn(8, 0x24); // Doppelpunkt
-
-  // Frames (Spalte 7 bis 1)
-  drawDigit(7, f / 10);
-  drawDigit(3, f % 10);
-
-  // Pusht das gesamte fertige Bild zeitgleich auf die Matrix
-  mx.control(MD_MAX72XX::UPDATE, MD_MAX72XX::ON);
-}
-
+// ---------------------------------------------------------------------------
+//  Globale Objekte
+// ---------------------------------------------------------------------------
 RTC_DS3231 rtc;
+WebServer  server(80);
+static gptimer_handle_t g_timer = nullptr;
 
-//TLC Levels
-#define highLevel 255 
-#define lowLevel 0 
-#define groundLevel 126 
+// ---------------------------------------------------------------------------
+//  Zustand, der zwischen ISRs und loop() geteilt wird
+//  (beide ISRs laufen auf Core 1 mit gleicher Priorität -> keine Verschachtelung)
+// ---------------------------------------------------------------------------
+static volatile bool     g_outputEnabled = true;
+static volatile bool     g_running       = false;  // Bits der aktuellen Sekunde laufen
+static volatile bool     g_tcValid       = false;  // Uhrzeit aus RTC übernommen
+static volatile uint32_t g_tcSec         = 0;      // gesendete Sekunde des Tages (0..86399)
+static volatile int32_t  g_tcOverride    = -1;     // wird bei nächster Flanke übernommen
+static volatile uint8_t  g_fps           = 25;
+static volatile uint8_t  g_pendingFps    = 25;
 
-//Pins
-#define tlcpin 4
-#define twentyfour 35
-#define twentyfive 34
-#define thirty 33
-#define RTCvcc 32
-#define LEDR 13
-#define LEDG 12
-#define LEDB 14
+static volatile uint32_t g_halfIdx   = 0;          // Halbbit-Index in der Sekunde
+static volatile uint32_t g_halfCount = 4000;       // fps * 80 Bits * 2
+static volatile uint64_t g_nextAlarm = 0;
+static volatile uint32_t g_step = 0, g_rem = 0, g_err = 0;
+static volatile uint8_t  g_frame = 0;
+static volatile bool     g_level = false;
 
-//Framerate
-int framerate = 25;
+static volatile uint64_t g_lastEdge   = 0;
+static volatile bool     g_haveEdge   = false;
+static volatile int32_t  g_periodQ8   = 1000000 << 8;  // gemessene µs/Sekunde * 256
+static volatile bool     g_edgeFlag   = false;
+static volatile uint32_t g_edgeCount  = 0;
 
-//DEBUG
-#define DEBUG false
+static DRAM_ATTR uint8_t g_bits[80];               // aktuelles LTC-Frame
 
-//conditional debugging
-#if DEBUG 
-  #define beginDebug()  do {  Serial.begin (115200); } while (0)
-  #define DebugLog(x)         Serial.println(x);
-#else
-  #define beginDebug()       ((void) 0)
-  #define DebugLog(x)        ((void) 0)
-#endif
-
-//other variables
-
-volatile unsigned char hourCount = 0;
-volatile unsigned char minuteCount = 0;
-volatile unsigned char secondCount = 0;
-volatile unsigned char frameCount = 0;
-
-volatile unsigned char bitCount = 0;
-volatile unsigned char updateCnt = 0;
-volatile unsigned char currentBit = 0;
-
-volatile unsigned char lastLevel = 0;
-volatile unsigned char polarBit = 0;
-
-hw_timer_t * timer = NULL;
-bool kannsenden = false;
-bool kannempfangen = true;
-
-//Network
-// data structure for transmission variables
-struct Data {
-  int hourCountSend = hourCount;
-  int minuteCountSend = minuteCount;
-  int secondCountSend = secondCount;
-  int frameCountSend = frameCount;
-};
-
-Data data;
-
-unsigned long previousMillis = 0;
-unsigned long long previousMicros = 0;
-unsigned long previousSecond = 0;
-unsigned long long newTimer = 0;
-unsigned long secondCounter = 0;
-unsigned long secondnow = 0;
-
-unsigned long long adjustedMicros = 0;
-unsigned long long rtcSyncInterval = 1000000ULL; // = 1 Second
-unsigned long long lastMicros = 0;
-DateTime lastRtcSyncTime; // Time of last RTC synchronization
-
-//Sync - Interval
-unsigned long interval = 3 * 1000; //in milliseconds
-unsigned long tempinterval = 0; //for initial clock setup on boot
-
-// The code of function setLevel(), timeUpdate() and timerInterrupt() is licenced and modified under MIT Licence:
-// Copyright (c) 2022 lydasia
-
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
-
-void IRAM_ATTR setLevel(void)
-{
-  int dutyCycle;
-  switch(bitCount)
-  {
-    case 0:
-      polarBit = 0;
-      currentBit = (((frameCount % 10) >> (1 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 1:
-      currentBit = (((frameCount % 10) >> (2 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 2:
-      currentBit = (((frameCount % 10) >> (3 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 3:
-      currentBit = (((frameCount % 10) >> (4 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 4:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 5:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 6:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 7:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 8:
-      currentBit = (((frameCount / 10 % 10) >> (1 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;  
-    case 9:
-      currentBit = (((frameCount / 10 % 10) >> (2 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;  
-    case 10:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 11:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 12:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 13:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 14:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 15:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 16:
-      currentBit = (((secondCount % 10) >> (1 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 17:
-      currentBit = (((secondCount % 10) >> (2 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 18:
-      currentBit = (((secondCount % 10) >> (3 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 19:
-      currentBit = (((secondCount % 10) >> (4 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 20:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 21:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 22:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 23:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 24:
-      currentBit = (((secondCount /10 % 10) >> (1 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 25:
-      currentBit = (((secondCount /10 % 10) >> (2 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break; 
-    case 26:
-      currentBit = (((secondCount /10 % 10) >> (3 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 27:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 28:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 29:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 30:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 31:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 32:
-      currentBit = (((minuteCount % 10) >> (1 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 33:
-      currentBit = (((minuteCount % 10) >> (2 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 34:
-      currentBit = (((minuteCount % 10) >> (3 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 35:
-      currentBit = (((minuteCount % 10) >> (4 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 36:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 37:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 38:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 39:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 40:
-      currentBit = (((minuteCount / 10 % 10) >> (1 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 41:
-      currentBit = (((minuteCount / 10 % 10) >> (2 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 42:
-      currentBit = (((minuteCount / 10 % 10) >> (3 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 43:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 44:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break; 
-    case 45:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 46:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 47:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break; 
-    case 48:
-      currentBit = (((hourCount % 10) >> (1 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 49:
-      currentBit = (((hourCount % 10) >> (2 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 50:
-      currentBit = (((hourCount % 10) >> (3 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 51:
-      currentBit = (((hourCount % 10) >> (4 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 52:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 53:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 54:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 55:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 56:
-      currentBit = (((hourCount / 10 % 10) >> (1 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 57:
-      currentBit = (((hourCount / 10 % 10) >> (2 - 1)) & 1);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break; 
-    case 58:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 59:
-      currentBit = (polarBit);
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 60:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 61:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 62:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 63:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 64:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 65:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 66:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 67:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 68:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 69:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 70:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 71:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 72:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 73:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 74:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 75:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 76:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 77:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 78:
-      currentBit = 0;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    case 79:
-      currentBit = 1;
-      dutyCycle = (lastLevel = (updateCnt?(currentBit?(!lastLevel):(lastLevel)):(!lastLevel))?(1):(0))?(highLevel):(lowLevel);
-      ledcWrite(0, dutyCycle);
-      if((updateCnt)&(!currentBit)){polarBit=!polarBit;};
-      break;
-    default:
-      ledcWrite(0, groundLevel);
-  }
+// ---------------------------------------------------------------------------
+//  LTC-Frame kodieren (SMPTE 12M)
+// ---------------------------------------------------------------------------
+static inline void IRAM_ATTR putBits(uint8_t start, uint8_t value, uint8_t count) {
+  for (uint8_t i = 0; i < count; i++) g_bits[start + i] = (value >> i) & 1;
 }
 
-// time update and count up
-void IRAM_ATTR timeUpdate(void)
-{
-  if(bitCount < 79)
-    {
-      bitCount ++;
-    }
-    else
-    {
-      bitCount = 0;
-      if(frameCount < framerate-1)
-      {
-        frameCount ++;
-      }
-      else
-      {
-        frameCount = 0;
-        if(secondCount < 59)
-        {
-          secondCount ++;
-        }
-        else
-        {
-          secondCount = 0;
-          if(minuteCount < 59)
-          {
-            minuteCount ++;
-          }
-          else
-          {
-            minuteCount = 0;
-            if(hourCount < 23)
-            {
-              hourCount ++;
-            }
-            else
-            {
-              hourCount = 0;
-            }
-          }
-        }
-      }      
-    }
-    
+static void IRAM_ATTR encodeFrame(uint32_t secOfDay, uint8_t frame, uint8_t fps) {
+  const uint8_t hh = secOfDay / 3600;
+  const uint8_t mm = (secOfDay / 60) % 60;
+  const uint8_t ss = secOfDay % 60;
+
+  for (uint8_t i = 0; i < 80; i++) g_bits[i] = 0;  // inkl. User-Bits & Flags = 0
+
+  putBits( 0, frame % 10, 4);   // Frame Einer
+  putBits( 8, frame / 10, 2);   // Frame Zehner   (Bit 10 Drop-Frame = 0, 11 Color = 0)
+  putBits(16, ss % 10,    4);   // Sekunden Einer
+  putBits(24, ss / 10,    3);   // Sekunden Zehner
+  putBits(32, mm % 10,    4);   // Minuten Einer
+  putBits(40, mm / 10,    3);   // Minuten Zehner
+  putBits(48, hh % 10,    4);   // Stunden Einer
+  putBits(56, hh / 10,    2);   // Stunden Zehner
+
+  // Sync-Wort (Bits 64..79): 0011 1111 1111 1101
+  g_bits[64] = 0; g_bits[65] = 0;
+  for (uint8_t i = 66; i <= 77; i++) g_bits[i] = 1;
+  g_bits[78] = 0; g_bits[79] = 1;
+
+  // Polaritäts-Korrekturbit: Bit 59 bei 25 fps, Bit 27 bei 24/30 fps.
+  // Sorgt für eine gerade Anzahl von 0-Bits (= gerade Anzahl 1-Bits) im Frame.
+  uint8_t ones = 0;
+  for (uint8_t i = 0; i < 80; i++) ones += g_bits[i];
+  if (ones & 1) g_bits[(fps == 25) ? 59 : 27] = 1;
 }
 
-
-void IRAM_ATTR timerInterrupt()
-{
-  setLevel();
-
-  //1/2 Bit Counter
-  if(updateCnt == 0)
-  {
-    updateCnt ++;
-  }
-  else
-  {
-    updateCnt = 0;
-    timeUpdate();
-  }
+// ---------------------------------------------------------------------------
+//  Ausgabe eines Halbbits (Biphase-Mark) + nächsten Timer-Alarm setzen
+// ---------------------------------------------------------------------------
+static inline void IRAM_ATTR writeLevel(bool high) {
+  if (high) REG_WRITE(GPIO_OUT_W1TS_REG, 1UL << PIN_LTC_OUT);
+  else      REG_WRITE(GPIO_OUT_W1TC_REG, 1UL << PIN_LTC_OUT);
 }
 
-//Timecode receiving
-void onDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
-  memcpy(&data, incomingData, sizeof(data));
-  /*Serial.printf("Empfangen von: %02X:%02X:%02X:%02X:%02X:%02X\n",
-                mac_addr[0], mac_addr[1], mac_addr[2], mac_addr[3], mac_addr[4], mac_addr[5]);*/
-  DebugLog("Data received!");
+static void IRAM_ATTR emitHalfBit() {
+  const uint32_t hb       = g_halfIdx;
+  const uint32_t inFrame  = hb % 160;
+  const uint8_t  bit      = inFrame >> 1;
+  const bool     secondHalf = inFrame & 1;
 
-  //Timecode receive
-  hourCount = data.hourCountSend;
-  minuteCount = data.minuteCountSend;
-  secondCount = data.secondCountSend;
-  frameCount = data.frameCountSend;
-
-  //RTC sync to received timecode
-  DateTime now = rtc.now();
-  int year = now.year();
-  int month = now.month();
-  int day = now.day();
-  rtc.adjust(DateTime(year, month, day, hourCount, minuteCount, secondCount));
-  DebugLog("E Timecode: " + String(data.hourCountSend) + ":" + String(data.minuteCountSend) + ":" + String(data.secondCountSend) + ":" + String(data.frameCountSend));
-
-  //LED to green
-  LEDdisplay(0,255,0);
-
-  //now the ESP32 receives until it receives nothing anymore. then it becomes the transmitter
-  kannsenden = false;
-  kannempfangen = true;
-}
-
-void setup()
-{
-  beginDebug();
-
-  //Power On RTC
-  pinMode(RTCvcc, OUTPUT);
-  digitalWrite(RTCvcc, HIGH);
-
-  //WIFI Broadcast Setup
-  WiFi.mode(WIFI_STA);
-  if (esp_now_init() != ESP_OK) {
-    DebugLog("ESP-NOW Init failed!");
-    return;
-  }
-  esp_now_register_recv_cb(onDataRecv);
-  uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  esp_now_peer_info_t peerInfo;
-  memset(&peerInfo, 0, sizeof(peerInfo));
-  memcpy(peerInfo.peer_addr, broadcastAddress, 6);
-  peerInfo.channel = 0;
-  peerInfo.encrypt = false;
-  if (esp_now_add_peer(&peerInfo) != ESP_OK) {
-    DebugLog("Add Peer failed!");
-    return;
-  }
-  
-  // RTC Setup
-  if (! rtc.begin()) {
-    DebugLog("Couldn't find RTC");
-    while (1);
-  }
-  if (rtc.lostPower()) {
-    DebugLog("RTC is NOT running!");
-    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
-    DebugLog("RTC adjusted!");
-  }
-  // uncomment for manual clock set
-  //rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
-  
-  //setup time on boot
-  DateTime now = rtc.now();
-  hourCount = now.hour();
-  minuteCount = now.minute();
-  secondCount = now.second();
-  data.hourCountSend = hourCount;
-  data.minuteCountSend = minuteCount; 
-  data.secondCountSend = secondCount;
-  data.frameCountSend = frameCount;
-  DebugLog(String(now.hour()) + ":" + String(now.minute()) + ":" + String(now.second()));
-  
-  //Set Output
-  pinMode(tlcpin, OUTPUT);
-  pinMode(twentyfour, INPUT);
-  pinMode(twentyfive, INPUT);
-  pinMode(thirty, INPUT);
-  pinMode(LEDR, OUTPUT);
-  pinMode(LEDG, OUTPUT);
-  pinMode(LEDB, OUTPUT);
-
-  // 50% PWM Ground Level
-  ledcSetup(0, 1000000/framerate , 8);
-  ledcAttachPin(tlcpin, 0);
-  ledcWrite(0, groundLevel);
-
-  // LED Setup
-  ledcSetup(1, 5000 , 8);
-  ledcAttachPin(LEDR, 1);
-  ledcSetup(2, 5000 , 8);
-  ledcAttachPin(LEDG, 2);
-  ledcSetup(3, 5000 , 8);
-  ledcAttachPin(LEDB, 3);
-  
-  //LED to red
-  LEDdisplay(255,0,0);
-
-  lastRtcSyncTime = rtc.now();
-  lastMicros = micros();
-
-  // -- Matrix Initialisierung für Filmklappe --
-  mx.begin();
-  mx.control(MD_MAX72XX::INTENSITY, 8); // Helligkeit von 0 (sehr dunkel) bis 15 (sehr hell)
-  mx.clear();
-
-  /*while(1)
-  {
-  }*/
-}
-
-void loop()
-{
-  if (digitalRead(twentyfour) == HIGH) {
-    framerate = 24;
-  } else if (digitalRead(twentyfive) == HIGH) {
-    framerate = 25;
-  } else if (digitalRead(thirty) == HIGH) {
-    framerate = 30;
-  }
-  
-  //when does a new second start
-  unsigned long long currentMicros = getAdjustedMicros();
-  if (currentMicros - previousMicros >= 1000000) {
-    previousMicros = currentMicros;
-    newTimer = currentMicros;
-    //correct frequency
-    ledcChangeFrequency(0, 1000000/framerate + 1/framerate, 8); //1000000/framerate
-    secondCounter = 0;
+  if (inFrame == 0) {
+    g_frame = hb / 160;
+    encodeFrame(g_tcSec, g_frame, g_fps);
   }
 
-  //Sync
-  unsigned long currentMillis = millis();
-  char str[20];
-  if (currentMillis - previousMillis >= tempinterval) {
-    previousMillis = currentMillis;
-    if (kannsenden && !kannempfangen) {
-      //send Timecode
-      uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-      
-      DateTime now = rtc.now();
-      hourCount = now.hour();
-      minuteCount = now.minute();
-      secondCount = now.second();
-
-      data.hourCountSend = hourCount;
-      data.minuteCountSend = minuteCount; 
-      data.secondCountSend = secondCount;
-      data.frameCountSend = frameCount;
-
-      esp_err_t result = esp_now_send(broadcastAddress, (uint8_t *) &data, sizeof(data));
-      if (result == ESP_OK) {
-        DebugLog("Data sent!");
-      } else {
-        DebugLog("Transmission failed!");
-      }
-
-      //LED Blau
-      LEDdisplay(0,0,255);
-
-      DebugLog("S Timecode: " + String(data.hourCountSend) + ":" + String(data.minuteCountSend) + ":" + String(data.secondCountSend) + ":" + String(data.frameCountSend));
-    }
-
-    
-    kannempfangen = false;
-    kannsenden = true;
-    tempinterval = interval;
+  // Biphase-Mark: Pegelwechsel zu Beginn jedes Bits,
+  // zusätzlicher Wechsel in der Bitmitte bei einer "1".
+  if (!secondHalf || g_bits[bit]) {
+    g_level = !g_level;
+    writeLevel(g_level);
   }
 
-  //Frame Timer
-  if (getAdjustedMicros() >= newTimer) {
-      newTimer += 1000000 / framerate / 80 / 2 + 0;
-      // Bit Timer
-      if (secondCounter < framerate * 80 * 2) {
-        timerInterrupt();
-      }
-      secondCounter++;
-  }
-  // Diese Variable merkt sich den letzten Frame, um unnötige Updates zu vermeiden
-  static uint8_t last_displayed_frame = 255; 
-  
-  if (frames != last_displayed_frame) {
-    updateTimecodeDisplay(hourCount, minuteCount, secondCount, frameCount);
-    last_displayed_frame = frames;
-  }
-  //DebugLog(String(getAdjustedMicros()) + ' ' + String(micros()));
-}
+  g_halfIdx = hb + 1;
+  if (g_halfIdx < g_halfCount) {
+    uint64_t next = g_nextAlarm + g_step;
+    uint32_t err  = g_err + g_rem;
+    if (err >= g_halfCount) { err -= g_halfCount; next++; }
+    g_err = err;
+    g_nextAlarm = next;
 
-void LEDdisplay(int R, int G, int B) {
-  R = abs(255-R);
-  G = abs(255-G);
-  B = abs(255-B);
-  ledcWrite(1, R);
-  ledcWrite(2, G);
-  ledcWrite(3, B);
-}
-
-unsigned long long getAdjustedMicros() {
-  unsigned long long currentMicros = micros();
-  unsigned long long elapsedMicros;
-
-  // Check for micros() rollover
-  if (currentMicros < lastMicros) {
-    elapsedMicros = (18446744073709551615ULL - lastMicros) + currentMicros + 1;
+    gptimer_alarm_config_t alarm = {};
+    alarm.alarm_count = next;
+    alarm.flags.auto_reload_on_alarm = false;
+    gptimer_set_alarm_action(g_timer, &alarm);
   } else {
-    elapsedMicros = currentMicros - lastMicros;
+    g_running = false;   // Sekunde fertig, warten auf nächste SQW-Flanke
   }
-  
-  adjustedMicros += elapsedMicros;
-  lastMicros = currentMicros;
-  
-  // Check if it's time to synchronize with RTC
-  if (elapsedMicros >= rtcSyncInterval) {
-    unsigned long long rtcElapsedMicros = (rtc.now() - lastRtcSyncTime).totalseconds() * 1000000ULL;
-    adjustedMicros += rtcElapsedMicros;
-    lastRtcSyncTime = rtc.now();
+}
+
+// Timer-Alarm: nächstes Halbbit
+static bool IRAM_ATTR onTimerAlarm(gptimer_handle_t, const gptimer_alarm_event_data_t *e, void *) {
+  // Veraltete Alarme (nach Neustart durch SQW-Flanke) ignorieren
+  if (!g_running || e->count_value < g_nextAlarm) return false;
+  emitHalfBit();
+  return false;
+}
+
+// SQW-Flanke (fallend): neue Sekunde beginnt
+static void IRAM_ATTR onSqwEdge(void *) {
+  uint64_t now = 0;
+  gptimer_get_raw_count(g_timer, &now);
+
+  // Sekundenlänge in Timer-Ticks messen und filtern (Ausreißer > ±500 ppm verwerfen,
+  // z.B. nach dem Stellen der Uhr)
+  if (g_haveEdge) {
+    uint32_t d = (uint32_t)(now - g_lastEdge);
+    if (d > 999500 && d < 1000500) {
+      const int32_t p = g_periodQ8;
+      g_periodQ8 = p + ((((int32_t)d << 8) - p) >> 3);
+    }
   }
-  
-  return adjustedMicros;
+  g_lastEdge = now;
+  g_haveEdge = true;
+  g_edgeCount = g_edgeCount + 1;
+  g_edgeFlag = true;
+
+  // Timecode-Sekunde weiterschalten
+  if (g_tcOverride >= 0) {
+    g_tcSec = (uint32_t)g_tcOverride;
+    g_tcOverride = -1;
+    g_tcValid = true;
+  } else if (g_tcValid) {
+    g_tcSec = (g_tcSec + 1) % 86400;
+  }
+
+  g_fps = g_pendingFps;
+
+  if (!g_tcValid || !g_outputEnabled) {
+    g_running = false;
+    return;
+  }
+
+  // Zeitplan für die Halbbits dieser Sekunde berechnen
+  const uint32_t n      = (uint32_t)g_fps * 160;
+  const uint32_t period = (uint32_t)(g_periodQ8 >> 8) - SCHEDULE_MARGIN_US;
+  g_halfCount = n;
+  g_step      = period / n;
+  g_rem       = period % n;
+  g_err       = 0;
+  g_halfIdx   = 0;
+  g_nextAlarm = now;
+  g_running   = true;
+
+  emitHalfBit();   // Frame 00, erstes Halbbit sofort auf der Flanke
+}
+
+// ---------------------------------------------------------------------------
+//  Hilfsfunktionen
+// ---------------------------------------------------------------------------
+static void setLed(bool on) {
+  digitalWrite(PIN_LED, (on ^ LED_ACTIVE_LOW) ? HIGH : LOW);
+}
+
+static String tcString() {
+  uint32_t s  = g_tcSec;
+  uint8_t  fr = g_running ? (uint8_t)(g_halfIdx / 160) : 0;
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%02u:%02u:%02u:%02u",
+           (unsigned)(s / 3600), (unsigned)((s / 60) % 60), (unsigned)(s % 60), fr);
+  return String(buf);
+}
+
+static uint32_t secOfDay(const DateTime &t) {
+  return (uint32_t)t.hour() * 3600UL + (uint32_t)t.minute() * 60UL + t.second();
+}
+
+// ---------------------------------------------------------------------------
+//  Deep Sleep (Ein/Aus-Schalter auf AUS)
+// ---------------------------------------------------------------------------
+static void goToSleep() {
+  if (DEBUG_SERIAL) { Serial.println("Schalter AUS -> Deep Sleep"); Serial.flush(); }
+
+  g_outputEnabled = false;
+  if (g_running) delay(1100);        // laufende Sekunde sauber beenden
+  writeLevel(false);
+  setLed(false);
+
+  server.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+
+  gpio_isr_handler_remove((gpio_num_t)PIN_RTC_SQW);
+  if (PIN_RTC_POWER >= 0) digitalWrite(PIN_RTC_POWER, LOW);  // DS3231 läuft auf Knopfzelle
+
+  // Aufwecken, sobald der Schalter wieder auf EIN (LOW) steht
+  rtc_gpio_init((gpio_num_t)PIN_POWER_SWITCH);
+  rtc_gpio_set_direction((gpio_num_t)PIN_POWER_SWITCH, RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_en((gpio_num_t)PIN_POWER_SWITCH);
+  rtc_gpio_pulldown_dis((gpio_num_t)PIN_POWER_SWITCH);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_POWER_SWITCH, 0);
+  esp_deep_sleep_start();
+}
+
+// ---------------------------------------------------------------------------
+//  Webinterface zum Stellen der Uhr
+// ---------------------------------------------------------------------------
+static const char INDEX_HTML[] PROGMEM = R"HTML(
+<!doctype html><html lang="de"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LTC Generator</title>
+<style>
+ body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:16px;text-align:center}
+ #tc{font:700 2.6em ui-monospace,monospace;letter-spacing:.05em;margin:.4em 0}
+ .info{color:#999;margin-bottom:1.5em}
+ button,input{font-size:1.1em;padding:.6em 1em;border-radius:8px;border:0;margin:.3em}
+ button{background:#e33;color:#fff;width:100%;max-width:320px}
+ button.sec{background:#444}
+ input{background:#222;color:#eee;width:9em}
+ #msg{margin-top:1em;color:#8f8;min-height:1.2em}
+</style></head><body>
+<h2>LTC Timecode Generator</h2>
+<div id="tc">--:--:--:--</div>
+<div class="info" id="info"></div>
+<button onclick="setPhone()">Handyzeit übernehmen</button><br><br>
+<input type="time" id="man" step="1"><br>
+<button class="sec" onclick="setManual()">Uhrzeit manuell setzen</button>
+<div id="msg"></div>
+<script>
+function q(id){return document.getElementById(id)}
+function send(d){
+  const p=new URLSearchParams({y:d.getFullYear(),mo:d.getMonth()+1,d:d.getDate(),
+    h:d.getHours(),mi:d.getMinutes(),s:d.getSeconds()});
+  return fetch('/set?'+p).then(r=>r.text()).then(t=>q('msg').textContent=t)
+    .catch(()=>q('msg').textContent='Fehler beim Senden');
+}
+function setPhone(){
+  q('msg').textContent='Warte auf volle Sekunde …';
+  // exakt auf der vollen Sekunde senden -> RTC-Sekundenzähler startet synchron
+  setTimeout(()=>send(new Date(Math.round(Date.now()/1000)*1000)),1000-new Date().getMilliseconds());
+}
+function setManual(){
+  const v=q('man').value; if(!v){q('msg').textContent='Bitte Uhrzeit eingeben';return}
+  const [h,m,s]=v.split(':').map(Number); const d=new Date(); d.setHours(h,m,s||0,0); send(d);
+}
+function poll(){
+  fetch('/status').then(r=>r.json()).then(j=>{
+    q('tc').textContent=j.tc;
+    q('info').textContent=j.fps+' fps · '+(j.running?'läuft':'wartet')+
+      ' · Abweichung ESP-Quarz: '+j.ppm+' ppm · RTC '+j.temp+' °C';
+  }).catch(()=>{});
+}
+setInterval(poll,250); poll();
+</script></body></html>
+)HTML";
+
+static void handleRoot() {
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+static void handleStatus() {
+  int32_t ppm = (g_periodQ8 >> 8) - 1000000;
+  String json = "{\"tc\":\"" + tcString() + "\",\"fps\":" + String(g_fps) +
+                ",\"running\":" + String(g_running ? "true" : "false") +
+                ",\"ppm\":" + String(ppm) +
+                ",\"temp\":" + String(rtc.getTemperature(), 1) + "}";
+  server.send(200, "application/json", json);
+}
+
+static volatile bool g_needResync = true;
+
+static void handleSet() {
+  if (!server.hasArg("h") || !server.hasArg("mi") || !server.hasArg("s")) {
+    server.send(400, "text/plain", "Parameter fehlen");
+    return;
+  }
+  DateTime now = rtc.now();
+  int y  = server.hasArg("y")  ? server.arg("y").toInt()  : now.year();
+  int mo = server.hasArg("mo") ? server.arg("mo").toInt() : now.month();
+  int d  = server.hasArg("d")  ? server.arg("d").toInt()  : now.day();
+  int h  = server.arg("h").toInt();
+  int mi = server.arg("mi").toInt();
+  int s  = server.arg("s").toInt();
+  if (h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59) {
+    server.send(400, "text/plain", "Ungültige Uhrzeit");
+    return;
+  }
+
+  // Schreiben der Sekunden setzt den 1-Hz-Teiler des DS3231 zurück:
+  // die nächste SQW-Flanke kommt genau 1 s nach diesem Zeitpunkt.
+  DateTime t(y, mo, d, h, mi, s);
+  rtc.adjust(t);
+  g_tcOverride = (int32_t)((secOfDay(t) + 1) % 86400);
+  g_needResync = true;
+
+  char buf[48];
+  snprintf(buf, sizeof(buf), "RTC gesetzt auf %02d:%02d:%02d", h, mi, s);
+  server.send(200, "text/plain", buf);
+  if (DEBUG_SERIAL) Serial.println(buf);
+}
+
+// ---------------------------------------------------------------------------
+//  Setup
+// ---------------------------------------------------------------------------
+static bool          g_wifiOn = false;
+static unsigned long g_bootMs = 0;
+
+void setup() {
+  if (DEBUG_SERIAL) Serial.begin(115200);
+
+  pinMode(PIN_LED, OUTPUT);
+  setLed(false);
+  pinMode(PIN_LTC_OUT, OUTPUT);
+  writeLevel(false);
+  pinMode(PIN_FPS_SWITCH, INPUT_PULLUP);
+
+  // Ein/Aus-Schalter: nach dem Aufwachen RTC-GPIO wieder freigeben
+  rtc_gpio_deinit((gpio_num_t)PIN_POWER_SWITCH);
+  pinMode(PIN_POWER_SWITCH, INPUT_PULLUP);
+  delay(20);
+  if (digitalRead(PIN_POWER_SWITCH) == HIGH) goToSleep();  // Schalter steht auf AUS
+
+  // DS3231 versorgen und initialisieren
+  if (PIN_RTC_POWER >= 0) {
+    pinMode(PIN_RTC_POWER, OUTPUT);
+    digitalWrite(PIN_RTC_POWER, HIGH);
+    delay(50);
+  }
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  if (!rtc.begin(&Wire)) {
+    if (DEBUG_SERIAL) Serial.println("FEHLER: DS3231 nicht gefunden!");
+  } else {
+    if (rtc.lostPower()) {
+      if (DEBUG_SERIAL) Serial.println("RTC hatte keinen Strom -> Kompilierzeit gesetzt");
+      rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    }
+    rtc.disable32K();
+    rtc.writeSqwPinMode(DS3231_SquareWave1Hz);
+  }
+
+  g_pendingFps = (digitalRead(PIN_FPS_SWITCH) == LOW) ? 24 : 25;
+  g_fps = g_pendingFps;
+
+  // Hardware-Timer: freilaufend mit 1 MHz
+  gptimer_config_t tcfg = {};
+  tcfg.clk_src       = GPTIMER_CLK_SRC_DEFAULT;
+  tcfg.direction     = GPTIMER_COUNT_UP;
+  tcfg.resolution_hz = 1000000;
+  ESP_ERROR_CHECK(gptimer_new_timer(&tcfg, &g_timer));
+  gptimer_event_callbacks_t cbs = {};
+  cbs.on_alarm = onTimerAlarm;
+  ESP_ERROR_CHECK(gptimer_register_event_callbacks(g_timer, &cbs, nullptr));
+  ESP_ERROR_CHECK(gptimer_enable(g_timer));
+  ESP_ERROR_CHECK(gptimer_start(g_timer));
+
+  // SQW-Interrupt (bewusst ohne ESP_INTR_FLAG_IRAM, damit er bei Flash-Zugriffen
+  // z.B. durch WLAN sicher verzögert statt abzustürzen)
+  gpio_config_t io = {};
+  io.pin_bit_mask = 1ULL << PIN_RTC_SQW;
+  io.mode         = GPIO_MODE_INPUT;
+  io.pull_up_en   = GPIO_PULLUP_ENABLE;
+  io.pull_down_en = GPIO_PULLDOWN_DISABLE;
+  io.intr_type    = GPIO_INTR_NEGEDGE;
+  gpio_config(&io);
+  gpio_install_isr_service(0);  // ESP_ERR_INVALID_STATE, falls schon installiert -> ok
+  gpio_isr_handler_add((gpio_num_t)PIN_RTC_SQW, onSqwEdge, nullptr);
+
+  // WLAN-Access-Point zum Stellen der Uhr
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(WIFI_SSID, WIFI_PASSWORD);
+  server.on("/", handleRoot);
+  server.on("/status", handleStatus);
+  server.on("/set", handleSet);
+  server.begin();
+  g_wifiOn = true;
+  g_bootMs = millis();
+
+  if (DEBUG_SERIAL) {
+    Serial.printf("LTC Generator gestartet, %u fps. WLAN '%s' -> http://%s\n",
+                  g_fps, WIFI_SSID, WiFi.softAPIP().toString().c_str());
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  Loop
+// ---------------------------------------------------------------------------
+void loop() {
+  static unsigned long lastEdgeMs   = 0;
+  static unsigned long checkAtMs    = 0;
+  static bool          checkPending = false;
+  static uint32_t      edgesSinceCheck = 0;
+  static int           powerStable  = 0;
+  static int           fpsLast      = -1;
+  static unsigned long fpsChangedMs = 0;
+  const unsigned long  nowMs = millis();
+
+  // --- Ein/Aus-Schalter (entprellt) ---
+  if (digitalRead(PIN_POWER_SWITCH) == HIGH) {
+    if (++powerStable > 50) goToSleep();   // ~50 ms stabil AUS
+  } else {
+    powerStable = 0;
+  }
+
+  // --- FPS-Schalter (entprellt, Übernahme zur nächsten vollen Sekunde) ---
+  int fpsNow = (digitalRead(PIN_FPS_SWITCH) == LOW) ? 24 : 25;
+  if (fpsNow != fpsLast) { fpsLast = fpsNow; fpsChangedMs = nowMs; }
+  if (nowMs - fpsChangedMs > 50 && fpsNow != g_pendingFps) {
+    g_pendingFps = fpsNow;
+    if (DEBUG_SERIAL) Serial.printf("Framerate -> %d fps\n", fpsNow);
+  }
+
+  // --- Nach jeder SQW-Flanke: Status, ggf. Abgleich mit der RTC ---
+  if (g_edgeFlag) {
+    g_edgeFlag = false;
+    lastEdgeMs = nowMs;
+    edgesSinceCheck++;
+    // RTC 100 ms nach der Flanke lesen (Sekundenregister ist dann sicher aktualisiert)
+    if (!g_tcValid || g_needResync || edgesSinceCheck >= 10) {
+      checkPending = true;
+      checkAtMs = nowMs + 100;
+    }
+    if (DEBUG_SERIAL && g_running) {
+      Serial.printf("TC %s  %u fps  ESP-Quarz %+d ppm\n",
+                    tcString().c_str(), g_fps, (int)((g_periodQ8 >> 8) - 1000000));
+    }
+    // LED-Blitz zum Sekundenbeginn
+    if (g_running) setLed(true);
+  }
+  if (g_running && nowMs - lastEdgeMs > (g_wifiOn ? 200UL : 20UL)) setLed(false);
+
+  if (checkPending && (long)(nowMs - checkAtMs) >= 0) {
+    checkPending = false;
+    edgesSinceCheck = 0;
+    uint32_t rtcSec = secOfDay(rtc.now());
+    if (!g_tcValid || rtcSec != g_tcSec) {
+      // Ab der nächsten Flanke mit der korrekten Zeit weitermachen
+      g_tcOverride = (int32_t)((rtcSec + 1) % 86400);
+      if (DEBUG_SERIAL && g_tcValid) Serial.println("TC an RTC neu ausgerichtet");
+    }
+    g_needResync = false;
+  }
+
+  // --- Fehler: kein SQW-Signal ---
+  if (nowMs - lastEdgeMs > 2500) {
+    setLed((nowMs / 100) & 1);
+    static unsigned long lastWarn = 0;
+    if (DEBUG_SERIAL && nowMs - lastWarn > 2000) {
+      lastWarn = nowMs;
+      Serial.println("FEHLER: kein 1-Hz-Signal vom DS3231 (SQW-Verbindung prüfen)");
+    }
+  }
+
+  // --- WLAN ---
+  if (g_wifiOn) {
+    server.handleClient();
+    if (nowMs - g_bootMs > WIFI_WINDOW_MS && WiFi.softAPgetStationNum() == 0) {
+      server.stop();
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_OFF);
+      g_wifiOn = false;
+      if (DEBUG_SERIAL) Serial.println("WLAN abgeschaltet (Akku sparen)");
+    }
+  }
+
+  delay(1);
 }
