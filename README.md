@@ -23,8 +23,8 @@ Originally based on the DIY Timecode Generator by Tim Kunz (https://github.com/m
 | BNC jack (optional) | Can be added later |
 | 2× SPST/SPDT switch | Power on/off, 24/25 fps |
 | 1× SPDT switch | Selects line or mic level |
-| Resistors | 2.2 kΩ, 1 kΩ, 10 kΩ, 100 Ω, 100 kΩ |
-| Capacitors | 15 nF (film or ceramic), 10 µF |
+| Resistors | 330 Ω, 220 Ω, 10 kΩ, 100 Ω, 100 kΩ (optional for tuning mic level: 10 Ω, 5.1 kΩ) |
+| Capacitors | 1× 100 nF ceramic (marked "104"), 2× 10 µF electrolytic |
 | Perfboard, wire, solder | |
 
 ## Required Boards / Libraries
@@ -49,28 +49,31 @@ All pins can be changed at the top of `LTC_Timecode_Generator.ino`.
 DS3231 GND goes to ESP32 GND. The power switch has to be on an RTC-capable GPIO, because it wakes the ESP32 from deep sleep.
 
 ## Output Stage
-The GPIO puts out a 3.3 V square wave. Resistors bring it down to camera level, and C1 slows the edges to the ~25 µs rise time that SMPTE 12M calls for.
+The GPIO puts out a 3.3 V square wave. Resistors bring it down to camera level, and C1 slows the edges to the ~25 µs rise time that SMPTE 12M calls for. The circuit uses only common parts from a standard resistor and capacitor kit.
 
 ```
- GPIO25 --[R1 2k2]--+---------------+--[R3 10k]--+------------- MIC tap
-                    |               |            |
-                  [R2 1k]      [C1 15nF]     [R4 100R]
-                    |               |            |
-                   GND             GND          GND
-                    ^
-                    +--- LINE tap (~1 Vpp, ~700 Ω source)
+ GPIO25 --[R1 330R]--+--------------+--[R3 10k]--+------------- MIC tap
+                     |              |            |
+                 [R2 220R]  [C1 100nF "104"] [R4 100R]
+                     |              |            |
+                    GND            GND          GND
+                     ^
+                     +--- LINE tap = node R1/R2/C1/R3 (~1.2-1.3 Vpp)
 
- LINE tap ----o\                   LINE/MIC switch (SPDT)
-                o----[C2 10µF]---+---- TRRS Tip + Ring1   (later: BNC center)
- MIC tap  ----o                  |
-                              [R5 100k]
-                                 |
- GND ----------------------------+---- TRRS Ring2 + Sleeve (later: BNC shield)
+                   C2 = 2x 10µF electrolytic, minus to minus in series (bipolar, ~5 µF)
+ LINE tap ----o\
+                o---(+ 10µF -)(- 10µF +)---+---- TRRS Tip + Ring1     (later: BNC center)
+ MIC tap  ----o                            |
+              LINE/MIC switch (SPDT)   [R5 100k]
+                                           |
+ GND --------------------------------------+---- TRRS Ring2 + Sleeve  (later: BNC shield)
 ```
 
-- **LINE (~1 Vpp):** for timecode inputs (e.g. BMPCC, Z CAM, RED, sync boxes)
-- **MIC (~10 mVpp):** for microphone inputs that record timecode as an audio track. If it is too quiet or too loud, change R4 (e.g. 220 Ω is louder) or use a 10 kΩ trimmer.
-- **C2** blocks DC and protects the circuit from the plug-in power of mic inputs.
+- **Where to take the line signal:** at the node between R1 and R2, where C1 and R3 also connect. Not directly at GPIO 25: that would be 3.3 Vpp with far too steep edges.
+- **LINE (~1.2–1.3 Vpp, ~130 Ω source):** for timecode inputs (e.g. BMPCC, Z CAM, RED, sync boxes).
+- **MIC (~13 mVpp):** for microphone inputs that record timecode as an audio track. If it is too loud, use R4 = 10 Ω (~1.3 mVpp). If it is too quiet, use R4 = 220 Ω (~28 mVpp) or R3 = 5.1 kΩ (~25 mVpp).
+- **Why R1/R2 have such low values:** only then does the 100 nF capacitor give the right rise time (τ = 330 Ω ∥ 220 Ω × 100 nF ≈ 13 µs, 10–90 % ≈ 29 µs; SMPTE asks for 25 ± 5 µs). GPIO 25 supplies at most ~10 mA.
+- **C2** blocks DC and protects the circuit from the plug-in power of mic inputs. Two electrolytic capacitors in series with minus facing minus act as a bipolar capacitor. That matters because the DC can come from either side: from the generator in line mode, from the camera's plug-in power in mic mode.
 - **TRRS:** Tip and Ring1 are joined, so both TRS (stereo) and TRRS cables work.
 - **BNC:** connect the center pin to the same point as TRRS Tip (after C2) and the shield to GND. Use line level for BNC.
 

@@ -39,28 +39,38 @@
  *
  *  Status-LED: Onboard-LED an GPIO 22 (low-aktiv)
  *
- *  LTC-Ausgang GPIO 25 -> analoge Ausgangsstufe (Pegel + Flankensteilheit):
+ *  LTC-Ausgang GPIO 25 -> analoge Ausgangsstufe (Pegel + Flankensteilheit).
+ *  Nur Standard-Bauteile: 330R, 220R, 10k, 100R, 100k, Keramik "104" (100 nF),
+ *  2× Elko 10 µF.
  *
- *   GPIO25 --[R1 2k2]--+---------------+--[R3 10k]--+------------- MIC-Abgriff
- *                      |               |            |
- *                    [R2 1k]      [C1 15nF]     [R4 100R]
- *                      |               |            |
- *                     GND             GND          GND
- *                      ^
- *                      +--- LINE-Abgriff (~1 Vss, Ri ≈ 700 Ω)
+ *   GPIO25 --[R1 330R]--+--------------+--[R3 10k]--+------------- MIC-Abgriff
+ *                       |              |            |
+ *                   [R2 220R]   [C1 100nF "104"] [R4 100R]
+ *                       |              |            |
+ *                      GND            GND          GND
+ *                       ^
+ *                       +--- LINE-Abgriff = Knoten R1/R2/C1/R3 (~1,2-1,3 Vss)
  *
- *   LINE-Abgriff ----o\                  Umschalter LINE/MIC (SPDT)
- *                      o----[C2 10µF]---+---- TRRS Tip + Ring1
- *   MIC-Abgriff  ----o                  |     (später parallel: BNC-Mitte)
- *                                    [R5 100k]  (definiert DC-Pegel)
- *                                       |
- *   GND ---------------------------------+---- TRRS Ring2 + Sleeve (BNC-Schirm)
+ *                     C2 = 2× Elko 10 µF, Minus an Minus in Reihe (bipolar, ~5 µF)
+ *   LINE-Abgriff ----o\
+ *                      o---(+ 10µF -)(- 10µF +)---+---- TRRS Tip + Ring1
+ *   MIC-Abgriff  ----o                            |     (später parallel: BNC-Mitte)
+ *                Umschalter LINE/MIC (SPDT)   [R5 100k] (definiert DC-Pegel)
+ *                                                 |
+ *   GND ------------------------------------------+---- TRRS Ring2 + Sleeve (BNC-Schirm)
  *
- *    - LINE ≈ 1 Vss: für TC-IN-Buchsen (BMPCC, Z CAM, RED, Tentacle-Eingänge …)
- *    - MIC  ≈ 10 mVss: für Mikrofoneingänge (Timecode als Audiospur)
- *      Bei Bedarf R4 anpassen (z.B. 220R für lauter) oder 10k-Trimmpoti nutzen.
- *    - C1 begrenzt die Anstiegszeit auf ~25 µs (SMPTE 12M: 25 ±5 µs).
+ *    - LINE NICHT direkt an GPIO 25 abgreifen (3,3 Vss, zu steile Flanken),
+ *      sondern am Knoten zwischen R1 und R2, an dem auch C1 und R3 hängen.
+ *    - LINE ≈ 1,2-1,3 Vss, Innenwiderstand ≈ 130 Ω: für TC-IN-Buchsen
+ *      (BMPCC, Z CAM, RED, Tentacle-Eingänge …).
+ *    - MIC ≈ 13 mVss: für Mikrofoneingänge (Timecode als Audiospur).
+ *      Zu laut  -> R4 = 10R  (≈ 1,3 mVss).
+ *      Zu leise -> R4 = 220R (≈ 28 mVss) oder R3 = 5k1 (≈ 25 mVss).
+ *    - R1/R2 sind bewusst niederohmig: Nur so ergibt C1 = 100 nF die von
+ *      SMPTE 12M geforderte Anstiegszeit (τ = 330R||220R · 100 nF ≈ 13 µs,
+ *      10-90 % ≈ 29 µs, Soll 25 ±5 µs). GPIO 25 liefert dabei max. ~10 mA.
  *    - C2 blockt DC und schützt vor Plug-in-Power des Mikrofoneingangs.
+ *      Zwei Elkos mit Minus an Minus vertragen Gleichspannung in beide Richtungen.
  *    - BNC-Erweiterung: BNC-Mitte an denselben Punkt wie TRRS Tip (nach C2),
  *      BNC-Schirm an GND. Für BNC am besten den LINE-Pegel verwenden.
  *    - Tip+Ring1 parallel: funktioniert mit TRS- (Stereo) und TRRS-Kabeln.
@@ -128,6 +138,7 @@
 RTC_DS3231 rtc;
 WebServer  server(80);
 static gptimer_handle_t g_timer = nullptr;
+static bool g_sqwIsrInstalled = false;
 
 // ---------------------------------------------------------------------------
 //  Zustand, der zwischen ISRs und loop() geteilt wird
@@ -326,8 +337,11 @@ static void goToSleep() {
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_OFF);
 
-  gpio_isr_handler_remove((gpio_num_t)PIN_RTC_SQW);
-  if (PIN_RTC_POWER >= 0) digitalWrite(PIN_RTC_POWER, LOW);  // DS3231 läuft auf Knopfzelle
+  if (g_sqwIsrInstalled) gpio_isr_handler_remove((gpio_num_t)PIN_RTC_SQW);
+  if (PIN_RTC_POWER >= 0) {                  // DS3231 läuft auf Knopfzelle
+    pinMode(PIN_RTC_POWER, OUTPUT);
+    digitalWrite(PIN_RTC_POWER, LOW);
+  }
 
   // Aufwecken, sobald der Schalter wieder auf EIN (LOW) steht
   rtc_gpio_init((gpio_num_t)PIN_POWER_SWITCH);
@@ -500,6 +514,7 @@ void setup() {
   gpio_config(&io);
   gpio_install_isr_service(0);  // ESP_ERR_INVALID_STATE, falls schon installiert -> ok
   gpio_isr_handler_add((gpio_num_t)PIN_RTC_SQW, onSqwEdge, nullptr);
+  g_sqwIsrInstalled = true;
 
   // WLAN-Access-Point zum Stellen der Uhr
   WiFi.persistent(false);
